@@ -1,0 +1,31 @@
+# Render Blueprint for one-click Silkylune deployment
+# Mounts a persistent disk for SQLite at /data so greetings survive restarts.
+services:
+  - type: web
+    name: silkylune
+    runtime: docker
+    plan: starter
+    healthCheckPath: /health
+    disk:
+      name: silkylune-data
+      mountPath: /data
+      sizeGB: 1
+    envVars:
+      - key: SILKYLUNE_ENV
+        value: production
+      - key: SILKYLUNE_HOST
+        value: 0.0.0.0
+      - key: SILKYLUNE_DB_PATH
+        value: /data/silkylune.db
+      - key: SILKYLUNE_COOKIE_SECURE
+        value: "true"
+      - key: SILKYLUNE_TRUST_PROXY_HEADERS
+        value: "true"
+      - key: SILKYLUNE_SECRET_KEY
+        generateValue: true
+      - key: SILKYLUNE_BASE_URL
+        sync: false
+      - key: SILKYLUNE_ADMIN_USERNAME
+        value: admin
+      - key: SILKYLUNE_ADMIN_PASSWORD_HASH
+        sync: false

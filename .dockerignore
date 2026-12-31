@@ -1,0 +1,22 @@
+# Secrets and local environment
+.env
+.env.*
+!.env.example
+
+# Local data and caches
+data/
+*.db
+*.db-shm
+*.db-wal
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# VCS and tests
+.git/
+.gitignore
+tests/
+README.md
+*.log
