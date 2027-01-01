@@ -21,7 +21,10 @@ def main() -> None:
         f"(public base URL: {config.base_url})",
         flush=True,
     )
-    print(f"SQLite database: {config.db_path}", flush=True)
+    if app.repo.engine == "postgresql":
+        print("Database engine: PostgreSQL (persistent via DATABASE_URL)", flush=True)
+    else:
+        print(f"Database engine: SQLite ({config.db_path})", flush=True)
 
     if config.secret_key_source == "file":
         print(
@@ -31,6 +34,15 @@ def main() -> None:
         )
 
     if config.is_production:
+        if app.repo.engine == "sqlite" and not config.sqlite_persistent:
+            print(
+                "[WARNING] Running in production on local SQLite WITHOUT DATABASE_URL. "
+                "Ephemeral hosts (such as Render Free) WIPE local files on every redeploy! "
+                "Attach a PostgreSQL database via DATABASE_URL (Render Postgres or Neon) to persist data permanently, "
+                "or set SILKYLUNE_PERSISTENT_DISK=true if a persistent disk is mounted.",
+                file=sys.stderr,
+                flush=True,
+            )
         if config.secret_key_ephemeral:
             print(
                 "[WARNING] SILKYLUNE_SECRET_KEY is not set and the database directory is not writable; "

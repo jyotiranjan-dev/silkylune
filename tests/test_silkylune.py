@@ -705,6 +705,165 @@ class HttpIntegrationTests(unittest.TestCase):
         after = self.app.repo.admin_stats()["total"]
         self.assertEqual(before, after)
 
+    def test_production_sqlite_shows_ephemeral_warning_and_health_engine(self) -> None:
+        # /health includes engine name without leaking any connection string
+        status, _, body = self._request("GET", "/health")
+        self.assertEqual(status, 200)
+        health = json.loads(body)
+        self.assertEqual(health["engine"], "sqlite")
+
+        # In production on SQLite without SILKYLUNE_PERSISTENT_DISK, /admin displays a clear warning
+        prod_cfg = Config(
+            **{
+                **self.config.__dict__,
+                "env": "production",
+                "database_url": "",
+                "sqlite_persistent": False,
+                "db_path": Path(self.tmpdir.name) / "ephemeral_warn.db",
+            }
+        )
+        prod_app = SilkyluneApp(prod_cfg)
+        prod_server = prod_app.make_server()
+        p_port = prod_server.server_address[1]
+        p_thread = threading.Thread(target=prod_server.serve_forever, daemon=True)
+        p_thread.start()
+        try:
+            jar = http.cookiejar.CookieJar()
+            opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{p_port}/admin/login",
+                data=urllib.parse.urlencode({"username": "admin", "password": self.admin_password}).encode("utf-8"),
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+                method="POST",
+            )
+            with opener.open(req) as resp:
+                self.assertEqual(resp.status, 200)
+                dash = resp.read().decode("utf-8")
+            self.assertIn("ephemeral storage detected", dash)
+            self.assertIn("DATABASE_URL", dash)
+        finally:
+            prod_server.shutdown()
+            prod_server.server_close()
+            prod_app.repo.close()
+
+
+class PostgresLayerTests(unittest.TestCase):
+    """Test PostgreSQL URL normalization, SQL translation, rollback retry, and auto-reconnect."""
+
+    def test_normalize_database_url(self) -> None:
+        from silkylune.config import normalize_database_url
+
+        self.assertEqual(
+            normalize_database_url("postgres://u:p@ep-demo.neon.tech/neondb"),
+            "postgresql://u:p@ep-demo.neon.tech/neondb?sslmode=prefer",
+        )
+        self.assertEqual(
+            normalize_database_url("postgresql://u:p@ep-demo.neon.tech/neondb?sslmode=require"),
+            "postgresql://u:p@ep-demo.neon.tech/neondb?sslmode=require",
+        )
+        self.assertEqual(
+            normalize_database_url("postgresql://u:p@localhost:5432/silkylune"),
+            "postgresql://u:p@localhost:5432/silkylune",
+        )
+
+    def test_sql_to_postgres_translation(self) -> None:
+        from silkylune.db import sql_to_postgres
+
+        ddl = "CREATE TABLE g (id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT)"
+        self.assertEqual(
+            sql_to_postgres(ddl),
+            "CREATE TABLE g (id SERIAL PRIMARY KEY, code TEXT)",
+        )
+        self.assertEqual(
+            sql_to_postgres("SELECT * FROM g WHERE code = ? AND status = ?"),
+            "SELECT * FROM g WHERE code = %s AND status = %s",
+        )
+
+    def test_postgres_repository_collision_rollback_and_reconnect(self) -> None:
+        import sqlite3 as _sqlite3
+        from silkylune.db import PostgresGreetingRepository
+
+        class FakeConnectionError(Exception):
+            pass
+
+        # Back a fake psycopg-style dict-row connection with in-memory SQLite so we
+        # execute real SQL while verifying %s placeholders, rollback, and reconnect.
+        backing = _sqlite3.connect(":memory:", check_same_thread=False)
+        backing.row_factory = _sqlite3.Row
+        state = {"rollbacks": 0, "connects": 0, "drop_next": False, "seen_placeholders": []}
+
+        class FakePgConn:
+            def execute(self, sql, params=()):
+                if state["drop_next"]:
+                    state["drop_next"] = False
+                    raise FakeConnectionError("SSL connection has been closed unexpectedly")
+                state["seen_placeholders"].append("%s" in sql or "?" not in sql)
+                # Translate back to SQLite strictly inside the fake driver
+                local_sql = sql.replace("SERIAL PRIMARY KEY", "INTEGER PRIMARY KEY AUTOINCREMENT").replace("%s", "?")
+                return backing.execute(local_sql, params)
+
+            def commit(self):
+                backing.commit()
+
+            def rollback(self):
+                state["rollbacks"] += 1
+                backing.rollback()
+
+            def close(self):
+                pass
+
+        def fake_connector(_url):
+            state["connects"] += 1
+            return FakePgConn(), (_sqlite3.IntegrityError,), (FakeConnectionError,)
+
+        codes = iter(["SameCode", "SameCode", "NextCode"])
+        repo = PostgresGreetingRepository(
+            "postgresql://u:p@db.example/app",
+            code_generator=lambda _n: next(codes),
+            connector=fake_connector,
+        )
+        try:
+            self.assertEqual(repo.engine, "postgresql")
+            self.assertTrue(all(state["seen_placeholders"]))
+            self.assertTrue(repo.health_check())
+
+            inp = validate_greeting_input(
+                {
+                    "occasion": "new-year",
+                    "template_id": "emerald-velvet",
+                    "recipient_name": "Nora",
+                    "message": "Cheers to the new year!",
+                }
+            ).data
+            assert inp is not None
+            first = repo.create_greeting(inp)
+            second = repo.create_greeting(inp)
+            self.assertEqual(first.record.code, "SameCode")
+            self.assertEqual(second.record.code, "NextCode")
+            self.assertEqual(state["rollbacks"], 1, "Postgres must rollback before retrying collision")
+
+            # Simulate idle SSL connection drop — repository must reconnect transparently
+            state["drop_next"] = True
+            fetched, status = repo.get_by_code("SameCode", increment_open=True)
+            self.assertEqual(status, "active")
+            assert fetched is not None
+            self.assertEqual(fetched.open_count, 1)
+            self.assertEqual(state["connects"], 2)
+
+            # Admin summary, stats, report, moderation, and delete all work cleanly
+            self.assertTrue(repo.create_report("SameCode", "spam", "test"))
+            stats = repo.admin_stats()
+            self.assertEqual(stats["total"], 2)
+            self.assertEqual(stats["total_opens"], 1)
+            self.assertEqual(stats["open_reports"], 1)
+            tpl = repo.admin_template_summary()
+            self.assertTrue(any(row["id"] == "emerald-velvet" and row["total_uses"] == 2 for row in tpl))
+            ok_mod, _ = repo.admin_moderate("admin", "SameCode", "disable", "check")
+            self.assertTrue(ok_mod)
+            self.assertEqual(repo.delete_with_token("NextCode", second.delete_token), "deleted")
+        finally:
+            backing.close()
+
 
 if __name__ == "__main__":
     unittest.main()

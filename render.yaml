@@ -1,22 +1,28 @@
-# Render Blueprint for one-click Silkylune deployment
-# Mounts a persistent disk for SQLite at /data so greetings survive restarts.
+# Render Blueprint for Silkylune deployment with persistent PostgreSQL.
+# Note: Render's 'free' PostgreSQL expires after 30 days. For permanent free
+# hosting with zero expiry, create a free database at https://neon.tech and set
+# DATABASE_URL in Render's Environment tab (or upgrade the Render DB plan).
+databases:
+  - name: silkylune-db
+    databaseName: silkylune
+    user: silkylune
+    plan: free
+
 services:
   - type: web
     name: silkylune
     runtime: docker
-    plan: starter
+    plan: free
     healthCheckPath: /health
-    disk:
-      name: silkylune-data
-      mountPath: /data
-      sizeGB: 1
     envVars:
       - key: SILKYLUNE_ENV
         value: production
       - key: SILKYLUNE_HOST
         value: 0.0.0.0
-      - key: SILKYLUNE_DB_PATH
-        value: /data/silkylune.db
+      - key: DATABASE_URL
+        fromDatabase:
+          name: silkylune-db
+          property: connectionString
       - key: SILKYLUNE_COOKIE_SECURE
         value: "true"
       - key: SILKYLUNE_TRUST_PROXY_HEADERS

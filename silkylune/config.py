@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import secrets
+import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -16,6 +17,29 @@ def _parse_int(value: str | None, default: int, minimum: int = 0) -> int:
     except ValueError:
         return default
     return max(minimum, parsed)
+
+
+def normalize_database_url(raw_url: str) -> str:
+    """Normalize PostgreSQL connection URLs (e.g. Render's postgres:// -> postgresql://).
+
+    Adds sslmode=prefer for non-local hosts when no explicit sslmode is supplied
+    so both Render internal URLs and TLS-only managed databases (Neon/Supabase)
+    connect cleanly.
+    """
+    url = raw_url.strip()
+    if not url:
+        return ""
+    if url.startswith("postgres://"):
+        url = "postgresql://" + url[len("postgres://"):]
+    if url.startswith("postgresql://"):
+        parsed = urllib.parse.urlsplit(url)
+        host = (parsed.hostname or "").lower()
+        params = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+        if host not in {"", "localhost", "127.0.0.1", "::1"} and "sslmode" not in params:
+            params["sslmode"] = ["prefer"]
+            query = urllib.parse.urlencode(params, doseq=True)
+            url = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path, query, parsed.fragment))
+    return url
 
 
 def _parse_bool(value: str | None, default: bool = False) -> bool:
@@ -98,10 +122,16 @@ class Config:
     trust_proxy_headers: bool
     secret_key_ephemeral: bool = False
     secret_key_source: str = "env"
+    database_url: str = ""
+    sqlite_persistent: bool = False
 
     @property
     def is_production(self) -> bool:
         return self.env.lower() == "production"
+
+    @property
+    def db_engine(self) -> str:
+        return "postgresql" if self.database_url.startswith("postgresql://") else "sqlite"
 
     @property
     def admin_configured(self) -> bool:
@@ -157,6 +187,12 @@ class Config:
         if secret_key_ephemeral:
             secret_key = secrets.token_hex(32)
 
+        raw_db_url = (
+            os.environ.get("SILKYLUNE_DATABASE_URL", "").strip()
+            or os.environ.get("DATABASE_URL", "").strip()
+        )
+        database_url = normalize_database_url(raw_db_url) if raw_db_url else ""
+
         return cls(
             env=env,
             host=host,
@@ -179,4 +215,6 @@ class Config:
             trust_proxy_headers=_parse_bool(os.environ.get("SILKYLUNE_TRUST_PROXY_HEADERS"), env == "production"),
             secret_key_ephemeral=secret_key_ephemeral,
             secret_key_source=secret_key_source,
+            database_url=database_url,
+            sqlite_persistent=_parse_bool(os.environ.get("SILKYLUNE_PERSISTENT_DISK"), False),
         )

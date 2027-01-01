@@ -1,2 +1,4 @@
-# Silkylune uses only the Python 3 standard library at runtime.
-# No third-party packages are required.
+# Local development uses stdlib SQLite with zero external dependencies.
+# PostgreSQL driver below is used automatically when DATABASE_URL is set
+# (recommended on Render, Railway, Fly, Neon, Supabase so data survives redeploys).
+psycopg[binary]>=3.2,<4

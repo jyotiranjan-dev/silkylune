@@ -69,30 +69,38 @@ python -c "from silkylune.security import hash_password; print(hash_password('yo
 
 ## Hosting online (production)
 
-Silkylune ships ready to deploy with **zero external dependencies**, gzip compression, HSTS/Secure cookie support, graceful `SIGTERM` shutdown, `/health` probes, and a persistent SQLite database.
+Silkylune supports **PostgreSQL (`DATABASE_URL`)** for persistent cloud hosting (so redeploys **never** delete greetings) and **SQLite** for local development.
+
+> **Important (Render Free tier):** Render wipes local container files (`silkylune.db`) on every redeploy and sleep cycle. Always connect a **PostgreSQL database** via `DATABASE_URL` — never rely on local SQLite on Render Free!
 
 ### Required production environment variables
 
 | Variable | Value |
 | --- | --- |
 | `SILKYLUNE_ENV` | `production` |
-| `SILKYLUNE_BASE_URL` | Your public domain, e.g. `https://silkylune.com` (no trailing slash) |
-| `SILKYLUNE_DB_PATH` | Path on persistent storage, e.g. `/data/silkylune.db` |
+| `DATABASE_URL` | PostgreSQL URL from **Neon** (free, no expiry) or **Render Postgres** |
+| `SILKYLUNE_BASE_URL` | Your public domain, e.g. `https://your-app.onrender.com` (no trailing slash) |
 | `SILKYLUNE_SECRET_KEY` | Long random hex string (`python -c "import secrets; print(secrets.token_hex(32))"`) |
 | `SILKYLUNE_ADMIN_USERNAME` | Admin login username |
 | `SILKYLUNE_ADMIN_PASSWORD_HASH` | Output of `python -c "from silkylune.security import hash_password; print(hash_password('...'))"` |
 | `SILKYLUNE_COOKIE_SECURE` | `true` (enables Secure cookies + HSTS header) |
 | `SILKYLUNE_TRUST_PROXY_HEADERS` | `true` (reads real client IP behind reverse proxies) |
 
-### Option 1 — Render (recommended one-click)
-Push this folder to a Git repo, connect it to Render, and it will auto-detect [render.yaml](render.yaml) (Docker + 1 GB persistent disk at `/data` + `/health` probe). Set `SILKYLUNE_BASE_URL` and `SILKYLUNE_ADMIN_PASSWORD_HASH` in the Render dashboard.
+### Recommended free permanent setup on Render (Neon Postgres)
+1. Create a free database at [neon.tech](https://neon.tech) (no 30-day expiry) and copy the `postgresql://...` connection string.
+2. Push this repo to GitHub so Render rebuilds using the updated `Dockerfile` (which installs `psycopg[binary]`).
+3. In **Render Dashboard → your service → Environment**, add **`DATABASE_URL`** with your Neon connection string and click **Save Changes**.
+4. Verify in `/health` (`"engine": "postgresql"`) and `/admin` (`PostgreSQL healthy`). Greetings now survive every redeploy and restart!
 
-### Option 2 — Docker (Railway / Fly.io / VPS)
+### Option 2 — Render Blueprint (`render.yaml`)
+Push this folder to GitHub and connect it via **New → Blueprint** on Render. `render.yaml` provisions a Render PostgreSQL database and wires `DATABASE_URL` automatically. *(Note: Render's free Postgres expires after 30 days; upgrade the DB or switch `DATABASE_URL` to Neon before then.)*
+
+### Option 3 — Docker (Railway / Fly.io / VPS)
 ```bash
 docker build -t silkylune .
 docker run -d --name silkylune \
   -p 8000:8000 \
-  -v silkylune-data:/data \
+  -e DATABASE_URL=postgresql://user:pass@host/db?sslmode=require \
   -e SILKYLUNE_BASE_URL=https://silkylune.com \
   -e SILKYLUNE_SECRET_KEY=<random-64-hex> \
   -e SILKYLUNE_ADMIN_USERNAME=admin \
@@ -100,9 +108,6 @@ docker run -d --name silkylune \
   silkylune
 ```
 Put HTTPS in front of port `8000` (e.g., Caddy, Nginx + Certbot, or Cloudflare).
-
-### Important production note
-Always mount a persistent volume for `SILKYLUNE_DB_PATH` — ephemeral filesystems lose saved greetings on restart.
 
 ## Notes on MVP scope
 

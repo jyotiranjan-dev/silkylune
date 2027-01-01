@@ -23,7 +23,7 @@ from .catalog import (
 )
 from .codes import is_valid_code_format
 from .config import Config
-from .db import GreetingRecord, GreetingRepository
+from .db import GreetingRecord, GreetingRepository, open_repository
 from .pages import (
     build_share_url,
     build_whatsapp_url,
@@ -59,11 +59,7 @@ class SilkyluneApp:
 
     def __init__(self, config: Config, repo: GreetingRepository | None = None) -> None:
         self.config = config
-        self.repo = repo or GreetingRepository(
-            db_path=config.db_path,
-            code_length=config.code_length,
-            retention_days=config.retention_days,
-        )
+        self.repo = repo or open_repository(config)
         self.rate_limiter = RateLimiter()
         self.sessions = AdminSessionStore()
         self.repo.expire_old_greetings()
@@ -498,6 +494,11 @@ class SilkyluneApp:
                     flash_kind = query.get("kind", ["info"])[0]
                     if flash_kind not in {"info", "success", "danger"}:
                         flash_kind = "info"
+                    show_ephemeral_warning = (
+                        app.config.is_production
+                        and app.repo.engine == "sqlite"
+                        and not app.config.sqlite_persistent
+                    )
                     self._send_html(
                         HTTPStatus.OK,
                         render_admin_dashboard(
@@ -516,6 +517,8 @@ class SilkyluneApp:
                             flash_message=flash,
                             flash_kind=flash_kind,
                             db_healthy=app.repo.health_check(),
+                            db_engine=app.repo.engine,
+                            show_ephemeral_warning=show_ephemeral_warning,
                             retention_days=app.config.retention_days,
                         ),
                         private_page=True,
@@ -527,7 +530,11 @@ class SilkyluneApp:
                     healthy = app.repo.health_check()
                     self._send_json(
                         HTTPStatus.OK if healthy else HTTPStatus.SERVICE_UNAVAILABLE,
-                        {"status": "ok" if healthy else "error", "database": "connected" if healthy else "error"},
+                        {
+                            "status": "ok" if healthy else "error",
+                            "database": "connected" if healthy else "error",
+                            "engine": app.repo.engine,
+                        },
                     )
                     return
                 if path == "/api/templates":

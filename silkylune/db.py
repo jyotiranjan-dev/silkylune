@@ -1,4 +1,10 @@
-"""SQLite data layer, schema migrations, and repository functions for Silkylune."""
+"""SQLite & PostgreSQL data layer, schema migrations, and repository functions for Silkylune.
+
+Local development and unit tests use stdlib SQLite with zero external dependencies.
+In production (Render, Railway, Fly, Neon, Supabase), setting DATABASE_URL (or
+SILKYLUNE_DATABASE_URL) automatically switches Silkylune to PostgreSQL so greetings,
+reports, and moderation logs survive every redeploy and restart.
+"""
 
 from __future__ import annotations
 
@@ -8,7 +14,7 @@ import threading
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from .catalog import ALLOWED_EFFECT_KEYS, DEFAULT_EFFECTS, LIMITS, OCCASIONS, THEMES
 from .codes import generate_delete_token, generate_short_code, hash_delete_token, verify_delete_token
@@ -35,6 +41,16 @@ def parse_iso(value: str | None) -> datetime | None:
         return parsed.astimezone(timezone.utc)
     except ValueError:
         return None
+
+
+def sql_to_postgres(sql: str) -> str:
+    """Convert internal ANSI SQLite queries/DDL to PostgreSQL syntax."""
+    converted = sql.replace("INTEGER PRIMARY KEY AUTOINCREMENT", "SERIAL PRIMARY KEY")
+    return converted.replace("?", "%s")
+
+
+def _split_sql_statements(script: str) -> List[str]:
+    return [stmt.strip() for stmt in script.split(";") if stmt.strip()]
 
 
 @dataclass(frozen=True)
@@ -145,7 +161,9 @@ MIGRATIONS: List[Tuple[int, str]] = [
 
 
 class GreetingRepository:
-    """Thread-safe SQLite repository with schema migrations and safe short-code retries."""
+    """Thread-safe repository supporting SQLite (default) and PostgreSQL (via DATABASE_URL)."""
+
+    engine: str = "sqlite"
 
     def __init__(
         self,
@@ -159,10 +177,13 @@ class GreetingRepository:
         self.retention_days = max(0, int(retention_days))
         self._code_generator = code_generator
         self._lock = threading.Lock()
+        self.engine = "sqlite"
         if str(self.db_path) != ":memory:":
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        self._conn: Any = sqlite3.connect(str(self.db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
+        self._integrity_errors: Tuple[type[BaseException], ...] = (sqlite3.IntegrityError,)
+        self._connection_errors: Tuple[type[BaseException], ...] = ()
         self._configure()
         self.migrate()
         self.seed_templates()
@@ -171,6 +192,10 @@ class GreetingRepository:
         with self._lock:
             self._conn.close()
 
+    def _reconnect_locked(self) -> None:
+        """Override in networked backends (PostgreSQL) to reopen dropped idle connections."""
+        return
+
     def _configure(self) -> None:
         with self._lock:
             self._conn.execute("PRAGMA foreign_keys = ON")
@@ -178,9 +203,41 @@ class GreetingRepository:
                 self._conn.execute("PRAGMA journal_mode = WAL")
             self._conn.execute("PRAGMA busy_timeout = 5000")
 
+    def _translate(self, sql: str) -> str:
+        return sql
+
+    def _exec_locked(self, sql: str, params: Sequence[Any] = ()) -> Any:
+        query = self._translate(sql)
+        try:
+            return self._conn.execute(query, params)
+        except self._connection_errors:
+            self._reconnect_locked()
+            return self._conn.execute(query, params)
+
+    def _exec_script_locked(self, script: str) -> None:
+        if self.engine == "sqlite":
+            self._conn.executescript(script)
+            return
+        for stmt in _split_sql_statements(script):
+            self._exec_locked(stmt)
+
+    def _commit_locked(self) -> None:
+        self._conn.commit()
+
+    def _rollback_locked(self) -> None:
+        try:
+            self._conn.rollback()
+        except Exception:
+            pass
+
+    def _row_dict(self, row: Any) -> Dict[str, Any]:
+        if isinstance(row, dict):
+            return dict(row)
+        return dict(row)
+
     def migrate(self) -> None:
         with self._lock:
-            self._conn.execute(
+            self._exec_locked(
                 """
                 CREATE TABLE IF NOT EXISTS schema_migrations (
                     version INTEGER PRIMARY KEY,
@@ -188,20 +245,21 @@ class GreetingRepository:
                 )
                 """
             )
+            self._commit_locked()
             applied = {
                 int(row["version"])
-                for row in self._conn.execute("SELECT version FROM schema_migrations").fetchall()
+                for row in self._exec_locked("SELECT version FROM schema_migrations").fetchall()
             }
             now = format_iso(utc_now())
             for version, script in MIGRATIONS:
                 if version in applied:
                     continue
-                self._conn.executescript(script)
-                self._conn.execute(
+                self._exec_script_locked(script)
+                self._exec_locked(
                     "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
                     (version, now),
                 )
-            self._conn.commit()
+            self._commit_locked()
 
     def seed_templates(self) -> None:
         with self._lock:
@@ -217,7 +275,7 @@ class GreetingRepository:
                     },
                     sort_keys=True,
                 )
-                self._conn.execute(
+                self._exec_locked(
                     """
                     INSERT INTO templates (
                         id, name, occasion, style_group, mood, description,
@@ -243,14 +301,14 @@ class GreetingRepository:
                         theme.animation_preset,
                     ),
                 )
-            self._conn.commit()
+            self._commit_locked()
 
     def health_check(self) -> bool:
         try:
             with self._lock:
-                row = self._conn.execute("SELECT 1").fetchone()
-            return bool(row and row[0] == 1)
-        except sqlite3.Error:
+                row = self._exec_locked("SELECT 1 AS ok").fetchone()
+            return bool(row and row["ok"] == 1)
+        except Exception:
             return False
 
     def create_greeting(self, data: GreetingInput, max_attempts: int = 8) -> CreatedGreeting:
@@ -269,7 +327,7 @@ class GreetingRepository:
             for _ in range(max_attempts):
                 code = self._code_generator(self.code_length)
                 try:
-                    self._conn.execute(
+                    self._exec_locked(
                         """
                         INSERT INTO greetings (
                             code, occasion, template_id, recipient_name, sender_name,
@@ -292,7 +350,7 @@ class GreetingRepository:
                             delete_token_hash,
                         ),
                     )
-                    self._conn.commit()
+                    self._commit_locked()
                     record = GreetingRecord(
                         code=code,
                         occasion=data.occasion,
@@ -309,12 +367,13 @@ class GreetingRepository:
                         open_count=0,
                     )
                     return CreatedGreeting(record=record, delete_token=delete_token)
-                except sqlite3.IntegrityError:
-                    # Collision on unique code — retry with a new cryptographically random code.
+                except self._integrity_errors:
+                    # PostgreSQL aborts the current transaction on constraint errors; rollback before retrying.
+                    self._rollback_locked()
                     continue
         raise RuntimeError("Could not allocate a unique greeting code after multiple attempts.")
 
-    def _row_to_record(self, row: sqlite3.Row) -> GreetingRecord:
+    def _row_to_record(self, row: Mapping[str, Any]) -> GreetingRecord:
         try:
             raw_settings = json.loads(row["settings_json"])
         except (TypeError, json.JSONDecodeError):
@@ -341,7 +400,7 @@ class GreetingRepository:
     def get_by_code(self, code: str, increment_open: bool = False) -> Tuple[Optional[GreetingRecord], str]:
         """Fetch a greeting by opaque code. Returns (record, state) where state is active/not_found/deleted/disabled/expired."""
         with self._lock:
-            row = self._conn.execute(
+            row = self._exec_locked(
                 """
                 SELECT code, occasion, template_id, recipient_name, sender_name,
                        message, personal_note, final_quote, settings_json,
@@ -357,23 +416,23 @@ class GreetingRepository:
             status = str(row["status"])
             expires_at = parse_iso(row["expires_at"])
             if status == "active" and expires_at is not None and expires_at <= utc_now():
-                self._conn.execute(
+                self._exec_locked(
                     "UPDATE greetings SET status = 'expired' WHERE code = ?",
                     (code,),
                 )
-                self._conn.commit()
+                self._commit_locked()
                 return None, "expired"
 
             if status != "active":
                 return None, status
 
             if increment_open:
-                self._conn.execute(
+                self._exec_locked(
                     "UPDATE greetings SET open_count = open_count + 1 WHERE code = ?",
                     (code,),
                 )
-                self._conn.commit()
-                row = self._conn.execute(
+                self._commit_locked()
+                row = self._exec_locked(
                     """
                     SELECT code, occasion, template_id, recipient_name, sender_name,
                            message, personal_note, final_quote, settings_json,
@@ -391,7 +450,7 @@ class GreetingRepository:
         Returns one of: 'deleted', 'not_found', 'already_deleted', 'unauthorized'.
         """
         with self._lock:
-            row = self._conn.execute(
+            row = self._exec_locked(
                 "SELECT status, delete_token_hash FROM greetings WHERE code = ?",
                 (code,),
             ).fetchone()
@@ -403,7 +462,7 @@ class GreetingRepository:
             if not verify_delete_token(delete_token, stored_hash):
                 return "unauthorized"
             now = format_iso(utc_now())
-            self._conn.execute(
+            self._exec_locked(
                 """
                 UPDATE greetings
                 SET status = 'deleted',
@@ -418,30 +477,30 @@ class GreetingRepository:
                 """,
                 (now, code),
             )
-            self._conn.commit()
+            self._commit_locked()
             return "deleted"
 
     def create_report(self, code: str, reason: str, details: str) -> bool:
         """Record an abuse report for an existing greeting code."""
         with self._lock:
-            row = self._conn.execute("SELECT status FROM greetings WHERE code = ?", (code,)).fetchone()
+            row = self._exec_locked("SELECT status FROM greetings WHERE code = ?", (code,)).fetchone()
             if row is None or row["status"] == "deleted":
                 return False
-            self._conn.execute(
+            self._exec_locked(
                 """
                 INSERT INTO abuse_reports (greeting_code, reason, details, status, created_at)
                 VALUES (?, ?, ?, 'open', ?)
                 """,
                 (code, reason, details, format_iso(utc_now())),
             )
-            self._conn.commit()
+            self._commit_locked()
             return True
 
     def expire_old_greetings(self) -> int:
         """Mark past-due active greetings as expired."""
         now = format_iso(utc_now())
         with self._lock:
-            cursor = self._conn.execute(
+            cursor = self._exec_locked(
                 """
                 UPDATE greetings
                 SET status = 'expired'
@@ -449,8 +508,8 @@ class GreetingRepository:
                 """,
                 (now,),
             )
-            self._conn.commit()
-            return int(cursor.rowcount)
+            self._commit_locked()
+            return max(0, int(cursor.rowcount or 0))
 
     # --- Admin operations (caller must enforce authenticated admin session + CSRF) ---
 
@@ -467,7 +526,7 @@ class GreetingRepository:
                 "active_templates": 0,
                 "active_occasions": sum(1 for o in OCCASIONS if o.is_active),
             }
-            for row in self._conn.execute(
+            for row in self._exec_locked(
                 "SELECT status, COUNT(*) AS cnt, COALESCE(SUM(open_count), 0) AS opens FROM greetings GROUP BY status"
             ).fetchall():
                 status = str(row["status"])
@@ -476,15 +535,15 @@ class GreetingRepository:
                 if status in counts:
                     counts[status] = cnt
                 counts["total_opens"] += int(row["opens"])
-            rep = self._conn.execute("SELECT COUNT(*) FROM abuse_reports WHERE status = 'open'").fetchone()
-            counts["open_reports"] = int(rep[0]) if rep else 0
-            tpl = self._conn.execute("SELECT COUNT(*) FROM templates WHERE is_active = 1").fetchone()
-            counts["active_templates"] = int(tpl[0]) if tpl else 0
+            rep = self._exec_locked("SELECT COUNT(*) AS cnt FROM abuse_reports WHERE status = 'open'").fetchone()
+            counts["open_reports"] = int(rep["cnt"]) if rep else 0
+            tpl = self._exec_locked("SELECT COUNT(*) AS cnt FROM templates WHERE is_active = 1").fetchone()
+            counts["active_templates"] = int(tpl["cnt"]) if tpl else 0
             return counts
 
     def admin_lookup(self, code: str) -> Optional[GreetingRecord]:
         with self._lock:
-            row = self._conn.execute(
+            row = self._exec_locked(
                 """
                 SELECT code, occasion, template_id, recipient_name, sender_name,
                        message, personal_note, final_quote, settings_json,
@@ -501,7 +560,7 @@ class GreetingRepository:
         allowed_statuses = {"active", "disabled", "expired", "deleted"}
         with self._lock:
             if status_filter in allowed_statuses:
-                rows = self._conn.execute(
+                rows = self._exec_locked(
                     """
                     SELECT code, occasion, template_id, status, open_count, created_at, expires_at
                     FROM greetings
@@ -512,7 +571,7 @@ class GreetingRepository:
                     (status_filter, limit),
                 ).fetchall()
             else:
-                rows = self._conn.execute(
+                rows = self._exec_locked(
                     """
                     SELECT code, occasion, template_id, status, open_count, created_at, expires_at
                     FROM greetings
@@ -521,29 +580,29 @@ class GreetingRepository:
                     """,
                     (limit,),
                 ).fetchall()
-            return [dict(row) for row in rows]
+            return [self._row_dict(row) for row in rows]
 
     def admin_template_summary(self) -> List[Dict[str, Any]]:
         """Return template status and aggregate greeting counts per theme."""
         with self._lock:
-            rows = self._conn.execute(
+            rows = self._exec_locked(
                 """
                 SELECT t.id, t.name, t.style_group, t.is_active,
                        COUNT(g.id) AS total_uses,
                        COALESCE(SUM(CASE WHEN g.status = 'active' THEN 1 ELSE 0 END), 0) AS active_uses
                 FROM templates t
                 LEFT JOIN greetings g ON g.template_id = t.id
-                GROUP BY t.id
+                GROUP BY t.id, t.name, t.style_group, t.is_active
                 ORDER BY total_uses DESC, t.name ASC
                 """
             ).fetchall()
-            return [dict(row) for row in rows]
+            return [self._row_dict(row) for row in rows]
 
     def admin_list_reports(self, status_filter: str = "all", limit: int = 50) -> List[Dict[str, Any]]:
         allowed = {"open", "reviewed", "dismissed"}
         with self._lock:
             if status_filter in allowed:
-                rows = self._conn.execute(
+                rows = self._exec_locked(
                     """
                     SELECT r.id, r.greeting_code, r.reason, r.details, r.status, r.created_at,
                            g.status AS greeting_status
@@ -556,7 +615,7 @@ class GreetingRepository:
                     (status_filter, limit),
                 ).fetchall()
             else:
-                rows = self._conn.execute(
+                rows = self._exec_locked(
                     """
                     SELECT r.id, r.greeting_code, r.reason, r.details, r.status, r.created_at,
                            g.status AS greeting_status
@@ -567,11 +626,11 @@ class GreetingRepository:
                     """,
                     (limit,),
                 ).fetchall()
-            return [dict(row) for row in rows]
+            return [self._row_dict(row) for row in rows]
 
     def admin_list_audit(self, limit: int = 25) -> List[Dict[str, Any]]:
         with self._lock:
-            rows = self._conn.execute(
+            rows = self._exec_locked(
                 """
                 SELECT admin_user, action, target_code, note, created_at
                 FROM moderation_audit
@@ -580,7 +639,7 @@ class GreetingRepository:
                 """,
                 (limit,),
             ).fetchall()
-            return [dict(row) for row in rows]
+            return [self._row_dict(row) for row in rows]
 
     def admin_moderate(self, admin_user: str, code: str, action: str, note: str = "") -> Tuple[bool, str]:
         """Apply moderation action ('disable', 'delete', 'restore') and record audit log.
@@ -591,7 +650,7 @@ class GreetingRepository:
             return False, "Unsupported moderation action."
         now = format_iso(utc_now())
         with self._lock:
-            row = self._conn.execute("SELECT status FROM greetings WHERE code = ?", (code,)).fetchone()
+            row = self._exec_locked("SELECT status FROM greetings WHERE code = ?", (code,)).fetchone()
             if row is None:
                 return False, f"Greeting {code} was not found."
             current_status = str(row["status"])
@@ -600,8 +659,8 @@ class GreetingRepository:
                     return False, f"Greeting {code} is already deleted and cannot be disabled."
                 if current_status == "disabled":
                     return False, f"Greeting {code} is already disabled."
-                self._conn.execute("UPDATE greetings SET status = 'disabled' WHERE code = ?", (code,))
-                self._conn.execute(
+                self._exec_locked("UPDATE greetings SET status = 'disabled' WHERE code = ?", (code,))
+                self._exec_locked(
                     "UPDATE abuse_reports SET status = 'reviewed' WHERE greeting_code = ? AND status = 'open'",
                     (code,),
                 )
@@ -609,7 +668,7 @@ class GreetingRepository:
             elif action == "delete":
                 if current_status == "deleted":
                     return False, f"Greeting {code} is already deleted."
-                self._conn.execute(
+                self._exec_locked(
                     """
                     UPDATE greetings
                     SET status = 'deleted',
@@ -624,7 +683,7 @@ class GreetingRepository:
                     """,
                     (now, code),
                 )
-                self._conn.execute(
+                self._exec_locked(
                     "UPDATE abuse_reports SET status = 'reviewed' WHERE greeting_code = ? AND status = 'open'",
                     (code,),
                 )
@@ -634,22 +693,22 @@ class GreetingRepository:
                     return False, f"Greeting {code} was permanently deleted and cannot be restored."
                 if current_status == "active":
                     return False, f"Greeting {code} is already active."
-                self._conn.execute("UPDATE greetings SET status = 'active' WHERE code = ?", (code,))
+                self._exec_locked("UPDATE greetings SET status = 'active' WHERE code = ?", (code,))
                 msg = f"Greeting {code} has been restored."
 
-            self._conn.execute(
+            self._exec_locked(
                 """
                 INSERT INTO moderation_audit (admin_user, action, target_code, note, created_at)
                 VALUES (?, ?, ?, ?, ?)
                 """,
                 (admin_user, action, code, note[:200], now),
             )
-            self._conn.commit()
+            self._commit_locked()
             return True, msg
 
     def admin_dismiss_report(self, admin_user: str, report_id: int) -> Tuple[bool, str]:
         with self._lock:
-            row = self._conn.execute(
+            row = self._exec_locked(
                 "SELECT greeting_code, status FROM abuse_reports WHERE id = ?",
                 (report_id,),
             ).fetchone()
@@ -657,13 +716,114 @@ class GreetingRepository:
                 return False, "Report not found."
             if row["status"] == "dismissed":
                 return False, "Report is already dismissed."
-            self._conn.execute("UPDATE abuse_reports SET status = 'dismissed' WHERE id = ?", (report_id,))
-            self._conn.execute(
+            self._exec_locked("UPDATE abuse_reports SET status = 'dismissed' WHERE id = ?", (report_id,))
+            self._exec_locked(
                 """
                 INSERT INTO moderation_audit (admin_user, action, target_code, note, created_at)
                 VALUES (?, 'dismiss_report', ?, ?, ?)
                 """,
                 (admin_user, str(row["greeting_code"]), f"Report #{report_id}", format_iso(utc_now())),
             )
-            self._conn.commit()
+            self._commit_locked()
             return True, f"Report #{report_id} dismissed."
+
+
+class _Psycopg2ConnectionAdapter:
+    """Normalizes psycopg2 connections to match psycopg v3's conn.execute() + dict rows."""
+
+    def __init__(self, conn: Any, cursor_factory: Any) -> None:
+        self._conn = conn
+        self._cursor_factory = cursor_factory
+
+    def execute(self, sql: str, params: Sequence[Any] = ()) -> Any:
+        cur = self._conn.cursor(cursor_factory=self._cursor_factory)
+        cur.execute(sql, params)
+        return cur
+
+    def commit(self) -> None:
+        self._conn.commit()
+
+    def rollback(self) -> None:
+        self._conn.rollback()
+
+    def close(self) -> None:
+        self._conn.close()
+
+
+def _default_pg_connector(database_url: str) -> Tuple[Any, Tuple[type[BaseException], ...], Tuple[type[BaseException], ...]]:
+    """Open a PostgreSQL connection using psycopg v3 (preferred) or psycopg2 (fallback)."""
+    try:
+        import psycopg  # type: ignore[import-not-found]
+        from psycopg.rows import dict_row  # type: ignore[import-not-found]
+
+        conn = psycopg.connect(database_url, row_factory=dict_row, connect_timeout=10)
+        return conn, (psycopg.IntegrityError,), (psycopg.OperationalError, psycopg.InterfaceError)
+    except ImportError:
+        pass
+
+    try:
+        import psycopg2  # type: ignore[import-not-found]
+        from psycopg2.extras import RealDictCursor  # type: ignore[import-not-found]
+
+        raw_conn = psycopg2.connect(database_url, connect_timeout=10)
+        return (
+            _Psycopg2ConnectionAdapter(raw_conn, RealDictCursor),
+            (psycopg2.IntegrityError,),
+            (psycopg2.OperationalError, psycopg2.InterfaceError),
+        )
+    except ImportError as exc:
+        raise RuntimeError(
+            "DATABASE_URL is set for PostgreSQL, but no driver is installed. "
+            "Install dependencies with: pip install -r requirements.txt"
+        ) from exc
+
+
+class PostgresGreetingRepository(GreetingRepository):
+    """Persistent PostgreSQL repository (Render Postgres, Neon, Supabase, Railway, etc.)."""
+
+    engine: str = "postgresql"
+
+    def __init__(
+        self,
+        database_url: str,
+        code_length: int = 8,
+        retention_days: int = 365,
+        code_generator: Callable[[int], str] = generate_short_code,
+        connector: Optional[Callable[[str], Tuple[Any, Tuple[type[BaseException], ...], Tuple[type[BaseException], ...]]]] = None,
+    ) -> None:
+        self.database_url = database_url
+        self.db_path = Path(":postgresql:")
+        self.code_length = max(8, int(code_length))
+        self.retention_days = max(0, int(retention_days))
+        self._code_generator = code_generator
+        self._connector = connector or _default_pg_connector
+        self._lock = threading.Lock()
+        self.engine = "postgresql"
+        self._conn, self._integrity_errors, self._connection_errors = self._connector(self.database_url)
+        self.migrate()
+        self.seed_templates()
+
+    def _reconnect_locked(self) -> None:
+        try:
+            self._conn.close()
+        except Exception:
+            pass
+        self._conn, self._integrity_errors, self._connection_errors = self._connector(self.database_url)
+
+    def _translate(self, sql: str) -> str:
+        return sql_to_postgres(sql)
+
+
+def open_repository(config: Any) -> GreetingRepository:
+    """Create the appropriate persistent repository from application Config."""
+    if getattr(config, "database_url", ""):
+        return PostgresGreetingRepository(
+            database_url=config.database_url,
+            code_length=config.code_length,
+            retention_days=config.retention_days,
+        )
+    return GreetingRepository(
+        db_path=config.db_path,
+        code_length=config.code_length,
+        retention_days=config.retention_days,
+    )

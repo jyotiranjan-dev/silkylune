@@ -1283,6 +1283,8 @@ def render_admin_dashboard(
     flash_message: Optional[str] = None,
     flash_kind: str = "info",
     db_healthy: bool = True,
+    db_engine: str = "sqlite",
+    show_ephemeral_warning: bool = False,
     retention_days: int = 365,
 ) -> str:
     greetings_list = recent_greetings or []
@@ -1476,6 +1478,19 @@ def render_admin_dashboard(
     else:
         audit_table = '<p class="card-text">No moderation actions recorded yet.</p>'
 
+    engine_label = "PostgreSQL" if db_engine == "postgresql" else "SQLite"
+    ephemeral_banner = (
+        '<div class="alert alert-danger" role="alert">'
+        "<strong>Warning — ephemeral storage detected:</strong> "
+        "This production server is using local SQLite without <code>DATABASE_URL</code>. "
+        "On hosts like Render Free, every redeploy wipes saved greetings. "
+        "Set <code>DATABASE_URL</code> to a PostgreSQL database (Render Postgres or Neon) to keep data permanently, "
+        "or set <code>SILKYLUNE_PERSISTENT_DISK=true</code> if you have mounted a persistent disk at <code>/data</code>."
+        "</div>"
+        if show_ephemeral_warning
+        else ""
+    )
+
     body = f"""
     <section class="page-section admin-dashboard-section">
       <div class="container">
@@ -1486,7 +1501,7 @@ def render_admin_dashboard(
             <p class="page-subtitle">
               Signed in as <strong>{esc(username)}</strong> &middot;
               <span class="health-dot {"is-ok" if db_healthy else "is-bad"}" aria-hidden="true"></span>
-              DB {"healthy" if db_healthy else "error"} &middot;
+              {esc(engine_label)} {"healthy" if db_healthy else "error"} &middot;
               Retention: {retention_days} days
             </p>
           </div>
@@ -1502,6 +1517,7 @@ def render_admin_dashboard(
           </div>
         </div>
 
+        {ephemeral_banner}
         {flash}
 
         <div class="stats-grid">

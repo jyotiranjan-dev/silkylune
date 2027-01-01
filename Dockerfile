@@ -1,5 +1,6 @@
 # Silkylune Production Dockerfile
-# Zero third-party runtime dependencies — lightweight Python 3.12 slim image.
+# Supports both PostgreSQL (via DATABASE_URL — survives every redeploy on Render)
+# and SQLite (via SILKYLUNE_DB_PATH on a mounted persistent disk at /data).
 FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -13,7 +14,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# Create a non-root user and persistent data directory for SQLite
+COPY requirements.txt ./requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt
+
+# Create a non-root user and optional persistent data directory for SQLite
 RUN groupadd --system silkylune && useradd --system --gid silkylune --home /app silkylune \
     && mkdir -p /data \
     && chown -R silkylune:silkylune /data /app
